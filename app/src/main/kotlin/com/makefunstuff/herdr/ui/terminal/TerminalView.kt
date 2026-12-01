@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.text.InputType
+import android.util.Log
 import android.view.GestureDetector
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -15,6 +16,11 @@ import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
+import androidx.annotation.FontRes
+import androidx.core.content.res.ResourcesCompat
+import com.makefunstuff.herdr.R
+import com.makefunstuff.herdr.core.terminal.FontCoverage
+import com.makefunstuff.herdr.core.terminal.GlyphFallback
 import com.makefunstuff.herdr.core.terminal.TerminalCanvas
 import com.makefunstuff.herdr.core.terminal.TerminalPainter
 import com.makefunstuff.herdr.core.terminal.TerminalPalette
@@ -69,10 +75,31 @@ class TerminalView(context: Context) : View(context) {
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.MONOSPACE }
     private val boldPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD) }
 
-    /** The face the grid is drawn in (the app's JetBrains Mono); bold is the same face, emboldened. */
-    fun setTypeface(face: Typeface) {
+    private val symbolsPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    /**
+     * The font the grid is drawn in (the app's Geist Mono, [res]); bold is the same face, emboldened. The
+     * Nerd Font icons it lacks (prompt symbols, issue #128) come from the bundled Symbols Nerd Font Mono.
+     */
+    fun setFont(@FontRes res: Int) {
+        val face = ResourcesCompat.getFont(context, res) ?: return
         textPaint.typeface = face
         boldPaint.typeface = Typeface.create(face, Typeface.BOLD)
+        // The symbols font (2.6 MB) and which code points each font has (from their cmaps) load off the main
+        // thread, once a process; until then icons draw as the platform would, and the grid redraws once they're in.
+        val app = context.applicationContext
+        Thread({
+            val symbols = ResourcesCompat.getFont(app, R.font.symbols_nerd_font_mono)
+            val glyphs = GlyphFallback(
+                coverage(app.resources, res),
+                if (symbols == null) FontCoverage.EMPTY else coverage(app.resources, R.font.symbols_nerd_font_mono),
+            )
+            post {
+                symbolsPaint.typeface = symbols
+                painter.glyphs = glyphs
+                invalidate()
+            }
+        }, "terminal-fonts").start()
         updateMetrics()
         reportGrid()
         invalidate()
@@ -211,6 +238,7 @@ class TerminalView(context: Context) : View(context) {
         }
 
         override fun drawText(text: String, x: Float, baseline: Float, maxWidth: Float, argb: Int, bold: Boolean, italic: Boolean) {
+            if (painter.glyphs.faceFor(text) == GlyphFallback.Face.Symbols) return drawSymbol(text, x, baseline, maxWidth, argb, bold, italic)
             val paint = if (bold) boldPaint else textPaint
             paint.color = argb
             paint.textSkewX = if (italic) -0.2f else 0f
@@ -219,6 +247,27 @@ class TerminalView(context: Context) : View(context) {
             paint.textScaleX = if (w > maxWidth * 1.05f && w > 0f) maxWidth / w else 1f
             canvas?.drawText(text, x, baseline, paint)
             paint.textScaleX = 1f
+        }
+
+        /** A Nerd Font icon from the symbols font, fitted to its cell by [GlyphFallback.fit]. */
+        private fun drawSymbol(text: String, x: Float, baseline: Float, maxWidth: Float, argb: Int, bold: Boolean, italic: Boolean) {
+            val p = symbolsPaint
+            p.textSize = fontSizePx
+            p.textScaleX = 1f
+            val fm = p.fontMetrics
+            val fit = GlyphFallback.fit(
+                text.codePointAt(0), p.measureText(text) / fontSizePx, fm.ascent / fontSizePx, fm.descent / fontSizePx,
+                maxWidth, cellH, fontSizePx,
+            )
+            p.textSize = fit.textSize
+            p.textScaleX = fit.scaleX
+            p.textSkewX = if (italic) -0.2f else 0f
+            p.isFakeBoldText = bold
+            p.color = argb
+            canvas?.drawText(text, x + fit.x, baseline - this@TerminalView.baseline + fit.baseline, p)
+            p.textScaleX = 1f
+            p.textSkewX = 0f
+            p.isFakeBoldText = false
         }
     }
 
@@ -398,6 +447,21 @@ class TerminalView(context: Context) : View(context) {
 
     companion object {
         private const val PAD = 4f
+        private val coverages = HashMap<Int, FontCoverage>()
+
+        /** Which code points a bundled font has, read once a process from its cmap; a failed read is logged and tried again next time. */
+        private fun coverage(resources: android.content.res.Resources, @FontRes res: Int): FontCoverage {
+            synchronized(coverages) { coverages[res] }?.let { return it }
+            val read = runCatching { resources.openRawResource(res).use(FontCoverage::read) }
+                .onFailure { Log.w("TerminalView", "can't read the font's cmap", it) }
+                .getOrNull()
+            if (read == null || read.size == 0) {
+                if (read != null) Log.w("TerminalView", "the font's cmap is empty or unreadable")
+                return FontCoverage.EMPTY
+            }
+            synchronized(coverages) { coverages[res] = read }
+            return read
+        }
     }
 }
 
